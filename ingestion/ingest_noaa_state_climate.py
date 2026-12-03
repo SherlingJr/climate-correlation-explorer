@@ -62,6 +62,7 @@ import io
 import logging
 import os
 import sys
+import time
 from datetime import date
 
 import pandas as pd
@@ -117,10 +118,36 @@ def _file_url(var: str, year: int, month: int, status: str) -> str:
     return f"{BASE_URL}/{year}/{var}-{yyyymm}-ste-{status}.csv"
 
 
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_DELAYS = [5, 15, 45, 90]  # seconds; 5 attempts total
+
+
+def _get_with_retry(url: str) -> requests.Response:
+    """GET with backoff for transient failures (NCEI occasionally answers
+    503 or drops the connection, which previously failed the whole run).
+    404 is NOT retried - it means the month isn't published yet."""
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            resp = requests.get(url, timeout=60)
+            if resp.status_code not in RETRY_STATUSES:
+                return resp
+            reason = f"HTTP {resp.status_code}"
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            resp, reason = None, type(exc).__name__
+        if attempt == len(RETRY_DELAYS):
+            if resp is not None:
+                return resp  # caller raises via raise_for_status
+            raise requests.ConnectionError(f"{reason} after {attempt + 1} attempts: {url}")
+        delay = RETRY_DELAYS[attempt]
+        log.warning("%s for %s - retrying in %ds (attempt %d/%d)",
+                    reason, url, delay, attempt + 1, len(RETRY_DELAYS) + 1)
+        time.sleep(delay)
+
+
 def _fetch_raw_csv(var: str, year: int, month: int) -> tuple[pd.DataFrame, str] | None:
     for status in STATUSES:
         url = _file_url(var, year, month, status)
-        resp = requests.get(url, timeout=60)
+        resp = _get_with_retry(url)
         if resp.status_code == 200:
             df = pd.read_csv(io.BytesIO(resp.content), header=None, dtype={COL_STATE_CODE: str})
             return df, url
